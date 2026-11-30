@@ -52,7 +52,12 @@ Or inside a Claude Code session:
 /plugin install hog@enricai
 ```
 
-To get updates later: `claude plugin marketplace update enricai`.
+To get updates later, run both commands, then restart Claude Code so the new hooks and skills load:
+
+```bash
+claude plugin marketplace update enricai
+claude plugin update hog@enricai
+```
 
 To try it without installing, clone the repo and load the plugin for one session:
 
