@@ -14,7 +14,7 @@ That's what this plugin does with a task. It doesn't stop at a first draft. It g
 
 You give it a task. It runs this loop on its own:
 
-1. **Plan (plan mode).** It appends *"Execute in your own git worktree please"* to the task. Claude enters its own worktree (`EnterWorktree`, under `.claude/worktrees/`), investigates, and writes a plan.
+1. **Plan (plan mode).** It appends *"Execute in your own git worktree please"* to the task. Claude enters its own worktree (`EnterWorktree`, under `.claude/worktrees/`), investigates, and writes a plan. If the task names an existing branch, worktree or PR as the place to do the work, the work goes there instead; see [Working on an existing branch, worktree or PR](#working-on-an-existing-branch-worktree-or-pr).
 2. **Confidence gate.** It asks *"How confident are you about each of the root causes/gaps and the root solutions? Give me a confidence matrix with percentages please."*
 3. **If any dimension is below 90%,** it asks Claude to *"do research online, investigate, read code, create temp scripts, etc. in order to bring all confidence dimensions to 90%. Don't actually execute any changes from the plan yet."* Then it repeats step 2.
    Steps 2 and 3 run **outside** plan mode, because checks sometimes need a test script or snippet. Claude can create new temp files. Editing or overwriting existing project files is blocked, which enforces "don't execute any changes from the plan yet". Temp files Claude creates outside `.hog-scratch/` are tracked, and Claude is told to delete them before executing and again before committing.
@@ -30,7 +30,7 @@ You give it a task. It runs this loop on its own:
    - **Any high or medium item:** Claude applies the changes and step 5 runs again.
    - **Only low items** (nits that don't affect correctness, completeness or compliance, like wording or comment typos): Claude applies them once and the run moves on, with no further double check. If one of those fixes turns out to need more than a small, safe edit, Claude flags it and it gets double-checked again.
    - **Nothing:** the review is clean and the run moves on.
-7. **When the review is clean (or only had low items),** Claude runs the full test suite first if you passed `--full-tests` (see below), then commits. (With `--no-pr`, it stops here instead: it deletes temp files, leaves the changes uncommitted in the worktree, and summarizes them.) Before creating the PR, it rebases onto the latest `origin/main` (or the repo's default branch). If there are conflicts, it's told: *"Rebase this branch onto main, preserving the features/changes/fixes from both branches."* It re-runs the checks for the code the conflicts touched, then pushes the branch and opens a PR (`gh pr create`) that says how each conflict was resolved. Finally it cleans up after itself: it stops any background processes it started, confirms everything is pushed, leaves and removes the worktree (with its `.hog-scratch/` and temp files), and deletes the run's saved state. Only the branch and the PR remain. If a conflict can't be resolved without dropping one side's work, Claude aborts the rebase, pushes nothing, and the loop pauses for you.
+7. **When the review is clean (or only had low items),** Claude runs the full test suite first if you passed `--full-tests` (see below), then commits. (With `--no-pr`, it stops here instead: it deletes temp files, leaves the changes uncommitted in the worktree, and summarizes them.) Before creating the PR, it rebases onto the latest `origin/main` (or the repo's default branch). If there are conflicts, it's told: *"Rebase this branch onto main, preserving the features/changes/fixes from both branches."* It re-runs the checks for the code the conflicts touched, then pushes the branch and opens a PR (`gh pr create`) that says how each conflict was resolved. Finally it cleans up after itself: it stops any background processes it started, confirms everything is pushed, leaves and removes the worktree (with its `.hog-scratch/` and temp files), and deletes the run's saved state. Only the branch and the PR remain. If a conflict can't be resolved without dropping one side's work, Claude aborts the rebase, pushes nothing, and the loop pauses for you. When the task named an existing branch or PR, this step differs: hog doesn't rebase onto main or force-push. It pulls the branch's new commits instead, then comments on the existing PR rather than opening a new one, and keeps any worktree that was already there (see [Working on an existing branch, worktree or PR](#working-on-an-existing-branch-worktree-or-pr)).
 
 **Optional full test suite (`--full-tests`, off by default).** After the review comes back clean, and before committing, pushing and opening the PR, Claude runs the repo's full test suite and waits for it. It changes no files during that step. If anything fails, Claude fixes the root cause (without weakening or skipping tests), the changes go through review again, and the full suite runs again. It pauses after 3 failing runs. If the rebase before the PR brings in new commits from main, the full suite runs again before pushing. CI is still never waited on. With `--no-pr`, the full suite runs before the wrap-up instead.
 
@@ -145,6 +145,28 @@ If that run still looks active in another session (it was updated in the last 30
 
 When resuming, Claude is told the step may have been cut off halfway, so it checks what's already done before continuing rather than starting the step over. `/hog:cancel` works the same way, including on a run left behind by a dead session (add `--force` if that run still looks active).
 
+### Working on an existing branch, worktree or PR
+
+If the task names where the work should go, hog does it there and doesn't create a new branch, worktree or PR:
+
+```
+/hog:run Address the review comments on https://github.com/acme/app/pull/42
+/hog:run On branch feature/billing-export, add CSV export for invoices
+```
+
+| The task names | Where the work happens |
+|---|---|
+| Nothing | A new worktree on a new branch from the default branch (the usual flow) |
+| A worktree, or a branch that's already checked out in one (the main checkout included) | That worktree |
+| A branch with no worktree | A new worktree under `.claude/worktrees/`, checked out on that existing branch (local, or created to track `origin/<branch>`) |
+| A PR | Its head branch, in the worktree it's checked out in, or in a new worktree on it as above. A PR from a fork is checked out with `gh pr checkout`. A merged or closed PR makes the run pause and ask |
+
+Claude reports what it picked with a `HOG_TARGET: {"branch": ..., "pr": ..., "worktree_existed": ...}` line at the end of the plan step, and the rest of the run follows it:
+
+- **Publish:** the branch may be shared, so hog never rebases it onto main and never force-pushes. It commits only the run's own changes (the worktree's `git status` from before the run is saved in the plan, so changes that were already there aren't swept in). It then runs `git pull --rebase --autostash` to pick up anything pushed meanwhile, using the same conflict rules as the usual rebase, and pushes with a plain `git push` to the branch's own remote. If the push is rejected, the run pauses.
+- **The PR:** for an existing PR, hog doesn't open another one or change its title or description. It adds a comment summarizing the run and reports that PR. For a branch, it first checks for an open PR on it (`gh pr list --head`), and only opens a new PR if there isn't one.
+- **Cleanup:** a worktree hog created for an existing branch is removed as usual, and the branch is kept. A worktree that was already there before the run is never removed, by the run's own cleanup or by `/hog:clean`. Only the run's scratch files and saved state are removed.
+
 ### One run per session
 
 Each session drives one hog run at a time. If you start `/hog:run` again in a session that still has an unfinished run, the old run is stopped and kept as a separate record, with its worktree left in place. You're told the record's ID, and `/hog:clean <that-id>` removes it.
@@ -156,6 +178,7 @@ A run that finishes with a PR cleans up after itself, leaving only the branch an
 | Situation | What's left behind | What to do |
 |---|---|---|
 | Finished with a PR | Nothing but the branch and the PR | Nothing |
+| Finished in a worktree that already existed | That worktree, which hog never removes | Nothing |
 | Finished with `--no-pr` | The worktree, because it holds your uncommitted changes | Commit or copy the changes, then `/hog:clean <session-id>` |
 | Cancelled, interrupted and not resumed, or abandoned | The worktree and the run's saved state | `/hog:clean <session-id>` or `/hog:clean --all` |
 | The worktree couldn't be removed at the end | The worktree | `/hog:clean <session-id>` (the end-of-run message names the ID) |
@@ -165,6 +188,7 @@ Run `/hog:clean` with no arguments to see every hog run for the repo, with its s
 Safety rules:
 - **Unsaved work is never silently discarded.** If a worktree has uncommitted changes, or commits that aren't on the remote, it's left alone and reported. Use `--force` to discard it anyway.
 - **Live runs are left alone.** A run another session updated in the last 30 minutes counts as live, so it's skipped unless you add `--force`. The window is set by `HOG_ABANDONED_AFTER_MINUTES`.
+- **Worktrees hog didn't create are kept.** If the run worked in a worktree that already existed, `/hog:clean` only removes the run's `.hog-scratch/` folder and saved state from it.
 - **Branches and PRs are protected.** Hog removes only the worktree *folder* (`git worktree remove`), never the branch. While it's cleaning, a hook blocks branch deletion (`git branch -d/-D`, `git push --delete`), `gh pr close`, and `ExitWorktree` with `action: "remove"`, because Claude Code's own worktree removal also deletes the branch.
 - **A `--no-pr` worktree on exit.** If you close Claude Code while a `--no-pr` run's worktree is still open, Claude Code asks whether to keep or remove it. Choose **keep**: removing deletes the worktree's changes and its branch.
 
@@ -184,7 +208,7 @@ Tip: add `.claude/worktrees/` to `.gitignore` so worktrees don't show up as untr
 The loop runs on three hooks in `hooks/hooks.json`, all handled by `scripts/hog.py`. State is kept in one JSON file per session.
 
 - **UserPromptSubmit.** Watches for `/hog:run`, `/hog:resume`, `/hog:cancel` and `/hog:clean`, plus a bare number typed in reply to "how many more rounds?". `run` creates the state, so the step rules apply from the very first plan turn. `resume` re-sends the current step's instructions.
-- **Stop.** When Claude finishes a reply, the hook reads the status line it ends with (it must be on a line of its own, so a passing mention doesn't count), for example `HOG_CONFIDENCE: {...}` or `HOG_REVIEW: {"changes_needed": false}`. It works out the next step and hands Claude the next prompt as hook feedback. The hook compares the percentages itself, so the 90% gate doesn't rely on Claude judging its own numbers.
+- **Stop.** When Claude finishes a reply, the hook reads the status line it ends with (it must be on a line of its own, so a passing mention doesn't count), for example `HOG_CONFIDENCE: {...}` or `HOG_REVIEW: {"changes_needed": false}`. The plan step can also report an existing branch, PR or worktree to work in (`HOG_TARGET: {...}`), which changes the publish and cleanup instructions. It works out the next step and hands Claude the next prompt as hook feedback. The hook compares the percentages itself, so the 90% gate doesn't rely on Claude judging its own numbers.
 - **PreToolUse.** Enforces each step's rules:
   - **Plan and review (plan mode):** no file changes except in `.hog-scratch/`.
   - **Confidence and research (outside plan mode):** new temp files are allowed, but existing project files can't be edited or overwritten.
