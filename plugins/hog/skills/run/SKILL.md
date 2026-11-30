@@ -11,6 +11,8 @@ $ARGUMENTS
 
 Execute in your own git worktree please. If the task names an existing branch, worktree or PR as the place to do the work, do the work there instead (see step 1).
 
+Always fix the root cause. Never fix the symptom or create band aids for fixes or fix issue using defensive coding (unless the user specified it).
+
 (If the task above starts with `--no-pr` and/or `--full-tests`, those are hog options, not part of the task. `--no-pr`: the run ends with the changes left uncommitted in the worktree, with no commit, push or PR. `--full-tests`: after a clean review, the full test suite is run and waited for before the final step.)
 
 You are running under **hog**. After each of your replies, a hook gives you the next instruction automatically. Each reply must end with the status line asked for, on a line of its own, because that is how the hook knows the step is finished. Don't ask the user for confirmation between steps. If you are truly blocked on something only the user can decide, explain it and end with `HOG_BLOCKED` on a line of its own.

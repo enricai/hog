@@ -104,6 +104,11 @@ SCRATCH_NOTE = ("You may write new temp scripts, test snippets or probe files to
                 "when it has to live there to run, such as a temporary test. Editing or overwriting existing project "
                 "files is blocked in this step.")
 
+# Appended to the task in the initial prompt (../skills/run/SKILL.md; keep in step) and re-sent with
+# the task when a new session resumes the run. Keep the "Remember:" reminder in CONFIDENCE_PROMPT in step too.
+ROOT_CAUSE_NOTE = ("Always fix the root cause. Never fix the symptom or create band aids for fixes or fix issue "
+                   "using defensive coding (unless the user specified it).")
+
 # Appended to every step that creates and/or executes a plan.
 NO_WAIT_NOTE = ("Don't wait for the full suite to pass as any part of validation. In the same vein, "
                 "don't wait for CI to complete as part of any validation.")
@@ -130,6 +135,8 @@ HOG_PLAN_READY"""
 
 CONFIDENCE_PROMPT = """[hog · confidence check · outside plan mode, no plan changes yet]
 How confident are you about each of the root causes/gaps and the root solutions? Give me a confidence matrix with percentages please.
+
+Remember: always fix the root cause. Never fix the symptom or create band aids for fixes or fix issue using defensive coding (unless the user specified it).
 
 Rules:
 - One row per root cause/gap AND one row per root solution. Base each % on evidence you actually gathered (code read, scripts run, docs found), and name that evidence.
@@ -402,6 +409,7 @@ def resume_context(st, cwd, adopted, permission_mode=None):
                      "worktree, .hog-scratch/plan.md and the step instructions below.")
         if st.get("task"):
             parts.append("The task, exactly as the user gave it:\n" + st["task"])
+        parts.append(ROOT_CAUSE_NOTE)
     wt = st.get("worktree")
     if wt and not _inside(cwd, wt):
         parts.append(f"First return to the run's worktree: call EnterWorktree with path {wt} "
