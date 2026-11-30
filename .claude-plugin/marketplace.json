@@ -1,0 +1,14 @@
+{
+  "name": "enricai",
+  "description": "Hands-off task runner: worktree plan, confidence gate, execute, escalating self-review, PR.",
+  "owner": {
+    "name": "enricai"
+  },
+  "plugins": [
+    {
+      "name": "hog",
+      "source": "./plugins/hog",
+      "description": "Task -> worktree plan -> confidence gate -> execute -> escalating self-review -> rebase -> PR"
+    }
+  ]
+}
