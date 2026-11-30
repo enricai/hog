@@ -19,6 +19,11 @@ Flow (one state file per session):
                                [--full-tests] fulltest ── fails ──▶ fix ─▶ review ...
                                                       ▼ passes / not enabled
                   publish (commit, rebase, push, PR) ─▶ cleanup ─▶ done      (--no-pr: wrapup ─▶ done)
+
+If the task names an existing branch, worktree or PR, the plan step works there and reports it with a
+HOG_TARGET line (st["target"]). Publish then pulls and pushes that branch (no rebase onto main, no force
+push) and comments on the existing PR instead of opening one, and cleanup never removes a worktree that
+was already there before the run.
 """
 import json
 import os
@@ -103,11 +108,23 @@ SCRATCH_NOTE = ("You may write new temp scripts, test snippets or probe files to
 NO_WAIT_NOTE = ("Don't wait for the full suite to pass as any part of validation. In the same vein, "
                 "don't wait for CI to complete as part of any validation.")
 
+# Where the work goes. Keep in step with step 1 of ../skills/run/SKILL.md.
+TARGET_RULES = """First check whether the task names an existing branch, worktree or pull request as the place to do the work (a PR URL or number, a branch name, a worktree path). Only an explicit reference counts.
+- Nothing named: create your own worktree with the EnterWorktree tool, with a short kebab-case name prefixed `hog-` (if it isn't available: `git fetch origin`, then `git worktree add .claude/worktrees/hog-<name> -b hog/<name> origin/<default-branch>`, and work there).
+- A PR is named: `gh pr view <number or url> --json number,url,state,headRefName,isCrossRepository,maintainerCanModify`. If it's merged or closed, explain that and end with HOG_BLOCKED. Otherwise the work goes on its head branch and into that PR: no new branch, no new PR.
+- A worktree is named, or the branch (or the PR's head branch) is already checked out in one (check `git worktree list --porcelain`, which includes the main checkout): do the work in that worktree. Call EnterWorktree with `path` set to it; if that's refused, work there with absolute paths. Don't create another worktree or branch.
+- A branch is named that isn't checked out in any worktree: still create a worktree, but on that existing branch, not a new one: `git fetch origin`, then `git worktree add .claude/worktrees/hog-<name> <branch>` (this also works when the branch only exists on origin). For a PR from a fork (isCrossRepository true): `git worktree add --detach .claude/worktrees/hog-<name>`, then run `gh pr checkout <number>` inside it. Then call EnterWorktree with `path` set to the new worktree. If the local branch is behind its upstream, fast-forward it (`git merge --ff-only @{u}`).
+- If a reference is genuinely ambiguous (for example several branches or PRs match), explain that and end with HOG_BLOCKED.
+When the work goes on an existing branch, also save the worktree's `git status --porcelain` from before you changed anything to .hog-scratch/plan.md, so changes that were already there are never taken for this run's, and add this line just before the status lines below:
+HOG_TARGET: {"branch": "<branch>", "pr": "<PR url, or null>", "worktree_existed": true|false}
+(`worktree_existed` is true only when you reused a worktree that was already there, and false when you created it.)"""
+
 PLAN_PROMPT = """[hog · plan · plan mode]
-If you haven't yet: enter your own worktree (the EnterWorktree tool, with a short kebab-case name prefixed `hog-`; if it isn't available, `git worktree add .claude/worktrees/hog-<name> -b hog/<name> origin/<default-branch>` and work there), and create `.hog-scratch/.gitignore` in it containing the single line `*`.
+If you haven't yet, pick the worktree to work in and enter it, then create `.hog-scratch/.gitignore` in it containing the single line `*`.
+""" + TARGET_RULES + """
 Finish the plan for the task (no file changes in this step, except saving the plan to .hog-scratch/plan.md): root causes/gaps, root solutions, exact files and changes, risks, and how you'll verify.
 """ + NO_WAIT_NOTE + """
-End your reply with these two lines:
+End your reply with these lines (the HOG_TARGET line above only when the work goes on an existing branch):
 HOG_WORKTREE: <absolute path of your worktree>
 HOG_PLAN_READY"""
 
@@ -209,6 +226,35 @@ Don't wait for CI to complete; report the PR as soon as it's open.
 End your reply with the line:
 HOG_PR: <pr url>"""
 
+PUBLISH_EXISTING_PROMPT = """[hog · publish · existing branch]
+The review came back clean. This run works on the existing branch `{branch}`{pr_note}, so don't create another branch or PR, don't rebase onto the default branch, and never force-push: other people may already be using this branch. From inside the worktree{wt}:
+1. Make sure nothing temporary gets committed (.hog-scratch/, temp scripts or tests from research{temp_files}, debug files, stray logs). Commit only this run's own changes: leave alone any uncommitted changes that were already in the worktree when the run started (they're listed in .hog-scratch/plan.md).
+2. Commit the changes, following this repo's commit message conventions (split into logical commits if the repo prefers that).
+3. Pick up anything pushed to the branch meanwhile: run `git fetch`, then, if the branch has an upstream (`git rev-parse --abbrev-ref @{{u}}` succeeds), `git -c core.editor=true pull --rebase --autostash`. This replays only this run's unpushed commits on top of the upstream.
+   If there are conflicts, resolve them this way: preserve the features/changes/fixes from both sides.
+   Resolve each conflicted file, `git add` it, and run `git -c core.editor=true rebase --continue` (so no editor opens) until the rebase finishes. Then re-run the tests / lint / type-checks for the code the conflicts touched. {no_wait}
+   If a conflict can't be resolved without dropping something from one side, run `git rebase --abort`, push nothing, explain which files conflict and why, and end with HOG_BLOCKED on a line of its own.
+{retest}4. Push: if the branch has an upstream, plain `git push` (it goes to the branch's own remote, which for a PR from a fork is the fork). If it has none, `git push -u origin HEAD`. If the push is rejected, don't force it: explain why and end with HOG_BLOCKED on a line of its own.
+5. {pr_step}
+Don't wait for CI to complete; report the PR as soon as it's updated.
+End your reply with the line:
+HOG_PR: <pr url>"""
+
+PR_COMMENT_NOTE = ("don't open another PR and don't change its title or description. Add a comment to it that "
+                   "summarizes this run: `gh pr comment {pr} --body-file <file>`, with the body file written in "
+                   ".hog-scratch/: the task, root causes, the solution, the final confidence matrix, how it was "
+                   "verified, and, if the pull had conflicts, how each was resolved.")
+
+EXISTING_PR_STEP = "This work belongs to the existing PR {pr}: " + PR_COMMENT_NOTE
+
+FIND_PR_STEP = ("Check whether the branch already has an open PR: `gh pr list --head {branch} --state open --json url`. "
+                "If it has one, that's the PR for this work: " + PR_COMMENT_NOTE.replace("{pr}", "<its url>") + " "
+                "If it has none, open one non-interactively: `gh pr create --base <default branch> --head {branch} "
+                "--title \"...\" --body-file <file>`. Write the body file in .hog-scratch/. Body: the task, root causes, "
+                "the solution, the final confidence matrix, how it was verified, and, if the pull had conflicts, how each "
+                "was resolved. If the repo has a PR template (for example .github/pull_request_template.md), fill it in "
+                "as the body, since gh skips the template when you pass a body.")
+
 WRAPUP_PROMPT = """[hog · wrap up · no commit / push / PR]
 The review came back clean. This run was started with --no-pr, so don't commit, push or open a PR. From inside the worktree{wt}:
 1. Delete temporary files (temp scripts or tests from research{temp_files}, debug files, stray logs). Leave .hog-scratch/ alone; it's git-ignored.
@@ -230,10 +276,20 @@ The PR is open: {pr}. Now clean up everything this run created, except the branc
 End your reply with exactly one line of JSON (no code fence):
 HOG_CLEANED: {{"worktree_removed": true|false, "notes": "<short note>"}}"""
 
+CLEANUP_EXISTING_PROMPT = """[hog · clean up]
+The PR is {pr}. This run worked in a worktree that already existed before it started ({wtpath}), so don't remove that worktree. Clean up only what this run added:
+1. Stop any background processes or watchers you started for this run (dev servers, test watchers, long-running commands).
+2. Delete this run's temp files (temp scripts or tests from research{temp_files}, debug files, stray logs) and the .hog-scratch/ folder, unless it was there before the run. Leave every other file alone, including changes that were already there when the run started.
+3. If you entered the worktree with EnterWorktree, leave it with action "keep" (never "remove": that would delete the worktree and its branch). Otherwise just work from the main checkout{project}.
+4. """ + KEEP_BRANCH_NOTE + """
+End your reply with exactly one line of JSON (no code fence):
+HOG_CLEANED: {{"worktree_removed": false, "notes": "<short note>"}}"""
+
 CLEAN_CMD_HEADER = """[hog · clean up runs]
 Clean up the hog runs listed below. For each one, remove everything the run created except its branch and PR:
 - Stop background processes or watchers you started for that run, if it ran in this session.
 - If its worktree still exists, check it for work that would be lost: changes outside .hog-scratch/ (`git -C <worktree> status --porcelain`), or commits that aren't on the remote (`git -C <worktree> log @{{u}}..HEAD`, or a branch with no upstream that has commits the default branch doesn't). {force_rule}
+- A run marked "worktree pre-existed" did its work in a worktree that was already there before the run: never remove that worktree, and skip the lost-work check and the removal steps for it. Only delete the run's .hog-scratch/ folder in it (if it's still there), then forget the run.
 - If you're currently inside that worktree, leave it first: ExitWorktree with action "keep" (never "remove", which also deletes the branch).
 - Remove the worktree folder with git, which leaves the branch alone: `git worktree remove --force <worktree>`, then `git worktree prune`. If git says it's locked by another live session, skip it and say so; only unlock (`git worktree unlock <worktree>`) when the owning session is gone.
 - """ + KEEP_BRANCH_NOTE + """
@@ -283,7 +339,19 @@ RETEST_AFTER_REBASE = ("   This run uses --full-tests: if the rebase brought in 
                        "don't push; explain the failures and end with HOG_BLOCKED on a line of its own.\n")
 
 
+RETEST_AFTER_PULL = ("   This run uses --full-tests: if the pull brought in new commits, run the FULL test suite again and "
+                     "wait for it before pushing (still don't wait for CI). If it fails, don't push; explain the "
+                     "failures and end with HOG_BLOCKED on a line of its own.\n")
+
+
 def publish_prompt(st, wt):
+    target = st.get("target")
+    if target:
+        branch, pr = target["branch"], target.get("pr")
+        pr_step = EXISTING_PR_STEP.format(pr=pr) if pr else FIND_PR_STEP.format(branch=branch)
+        return PUBLISH_EXISTING_PROMPT.format(
+            branch=branch, pr_note=f" of PR {pr}" if pr else "", wt=wt, temp_files=temp_files_inline(st),
+            no_wait=NO_WAIT_NOTE, retest=RETEST_AFTER_PULL if st.get("full_tests") else "", pr_step=pr_step)
     return PUBLISH_PROMPT.format(wt=wt, temp_files=temp_files_inline(st), no_wait=NO_WAIT_NOTE,
                                  retest=RETEST_AFTER_REBASE if st.get("full_tests") else "")
 
@@ -337,7 +405,7 @@ def resume_context(st, cwd, adopted, permission_mode=None):
     wt = st.get("worktree")
     if wt and not _inside(cwd, wt):
         parts.append(f"First return to the run's worktree: call EnterWorktree with path {wt} "
-                     f"(or, if that tool isn't available, work in {wt} with absolute paths).")
+                     f"(or, if that tool isn't available or refuses the path, work in {wt} with absolute paths).")
     if st.get("extra_rounds_granted"):
         n = st.pop("extra_rounds_granted")
         parts.append(f"The user approved {n} more double-check round{'s' if n != 1 else ''}. First apply the "
@@ -383,9 +451,17 @@ def phase_prompt(st):
     return ""
 
 
+def worktree_existed(st):
+    return bool((st.get("target") or {}).get("worktree_existed"))
+
+
 def cleanup_prompt(st):
     wt = st.get("worktree")
     proj = st.get("project_dir")
+    if worktree_existed(st):
+        return CLEANUP_EXISTING_PROMPT.format(pr=st.get("pr", "(see above)"), wtpath=wt or "see above",
+                                              temp_files=temp_files_inline(st),
+                                              project=f" ({proj})" if proj else "")
     return CLEANUP_PROMPT.format(pr=st.get("pr", "(see above)"), wt=wt_suffix(st),
                                  project=f" ({proj})" if proj else "",
                                  wtpath=wt or "<worktree path>")
@@ -438,6 +514,7 @@ def new_state(no_pr=False, full_tests=False):
         "review_limit": MAX_REVIEW_ROUNDS,
         "nags": 0,
         "worktree": None,
+        "target": None,  # existing branch/PR/worktree the task named (see TARGET_RULES), else None
         "history": [],
         "started_at": time.time(),
     }
@@ -603,6 +680,34 @@ def parse_json_after(text, label):
         return None
 
 
+TARGET_LINE_RE = re.compile(r"(?m)^[\s`*_>-]*HOG_TARGET:[ \t]*`?(?={)")
+
+
+def parse_target(text):
+    """The last `HOG_TARGET: {...}` line, as {"branch", "pr", "worktree_existed"}, or None if there is
+    none or it's a placeholder copied from the instructions."""
+    found = list(TARGET_LINE_RE.finditer(text or ""))
+    if not found:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text[found[-1].end():])
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    branch = str(obj.get("branch") or "").strip()
+    if not branch or "<" in branch or any(c.isspace() for c in branch):
+        return None
+    pr = obj.get("pr")
+    pr = str(pr).strip() if pr not in (None, "", False) else None
+    if pr and (pr.lower() in ("null", "none") or "<" in pr):
+        pr = None
+    existed = obj.get("worktree_existed")
+    if isinstance(existed, str):
+        existed = existed.strip().lower() in ("true", "yes", "1")
+    return {"branch": branch, "pr": pr, "worktree_existed": bool(existed)}
+
+
 SEVERITIES = ("high", "medium", "low")
 
 
@@ -759,7 +864,8 @@ def on_clean(data, session_id, st, args):
         status = run_status(r, session_id)
         updated = time.strftime("%Y-%m-%d %H:%M", time.localtime(r.get("updated_at", 0)))
         return (f"- session {r['session_id']} | status: {status} (step: {r.get('phase')}) | "
-                f"task: {short(r.get('task')) or '?'} | worktree: {r.get('worktree') or 'none recorded'} | "
+                f"task: {short(r.get('task')) or '?'} | worktree: {r.get('worktree') or 'none recorded'}"
+                f"{' (worktree pre-existed: keep it)' if worktree_existed(r) else ''} | "
                 f"last activity: {updated}")
 
     if not ids and not want_all:
@@ -846,6 +952,10 @@ def on_stop(data):
         st["worktree"] = wt_m.group(1)
     elif not st.get("worktree") and "/.claude/worktrees/" in (data.get("cwd") or ""):
         st["worktree"] = data["cwd"]
+    # The existing branch/PR/worktree the task named, if any (see TARGET_RULES).
+    target = parse_target(text)
+    if target:
+        st["target"] = target
     wt = wt_suffix(st)
 
     def cont(prompt):
@@ -1011,6 +1121,11 @@ def on_stop(data):
         if isinstance(removed, str):
             removed = removed.strip().lower() in ("true", "yes", "1")
         pr = st.get("pr", "")
+        if worktree_existed(st):
+            forget(session_id)  # the worktree was there before the run, so it stays on purpose
+            emit({"systemMessage": f"Hog done. PR: {pr}. The run worked in a worktree that already existed "
+                                   f"({st.get('worktree') or 'see above'}), so it was kept; the run's scratch "
+                                   "files and saved state were cleaned up, and the branch and the PR are kept."})
         if removed:
             forget(session_id)  # nothing left of this run but its branch and PR
             emit({"systemMessage": f"Hog done. PR: {pr}. Cleaned up the worktree and the run's state; "
