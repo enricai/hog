@@ -12,7 +12,7 @@ Flow (one state file per session):
   plan ─▶ confidence ──all ≥ threshold──▶ execute ─▶ review ◀─────────────┐
             ▲   │ any below                           │ medium/high items │
             │   ▼                                     ├──▶ fix ───────────┘
-          research                                    │   (after 7 rounds: ask the user how many more)
+          research                                    │   (stopped converging: pause and ask the user)
                                                       ├──▶ low items only: fix once, no re-review ─┐
                                                       ▼ clean                                     │
                                                       ◀───────────────────────────────────────────┘
@@ -24,6 +24,12 @@ If the task names an existing branch, worktree or PR, the plan step works there 
 HOG_TARGET line (st["target"]). Publish then pulls and pushes that branch (no rebase onto main, no force
 push) and comments on the existing PR instead of opening one, and cleanup never removes a worktree that
 was already there before the run.
+
+The loops that repeat until something is good enough (research, the double checks, full-suite fixes) aren't
+capped at a number of rounds. Each report gets a "distance from done" score (see the *_score functions), and
+a loop pauses for the user only when it stops converging: when the last PATIENCE reports never beat the best
+earlier one by at least MIN_DELTA. Scores are never negative and every new best drops by at least MIN_DELTA,
+so a loop ends (done or paused) within (first score / MIN_DELTA + 1) * PATIENCE + 1 rounds.
 """
 import json
 import os
@@ -34,8 +40,12 @@ import time
 
 # ---------------------------------------------------------------- settings
 THRESHOLD = int(os.environ.get("HOG_CONFIDENCE_THRESHOLD", "90"))
-MAX_RESEARCH_ROUNDS = int(os.environ.get("HOG_MAX_RESEARCH_ROUNDS", "5"))
-MAX_REVIEW_ROUNDS = int(os.environ.get("HOG_MAX_REVIEW_ROUNDS", "7"))
+# Convergence gate: a loop is stalled when this many reports in a row bring no new best score.
+PATIENCE = max(1, int(os.environ.get("HOG_PATIENCE", "3")))
+MIN_DELTA = 1  # a new best must beat the old one by at least this much (1 item, or 1 confidence point)
+# Review score weights: a high item counts as several mediums. Low items never trigger another double
+# check (a low-only review ends the loop), so they don't count.
+SEVERITY_WEIGHT = {"high": 3, "medium": 1, "low": 0}
 MAX_NAGS = 2  # times we re-ask for a missing status line before pausing
 # "context" = Stop hook feedback (recommended by the docs); "block" = older decision/reason form.
 STOP_MODE = os.environ.get("HOG_STOP_MODE", "context")
@@ -66,7 +76,6 @@ def env_on(name):
 NO_PR_ENV = env_on("HOG_NO_PR")
 # Optional: run the full test suite (and wait for it) after a clean review, before commit/push/PR.
 FULL_TESTS_ENV = env_on("HOG_FULL_TESTS")
-MAX_FULLTEST_ROUNDS = int(os.environ.get("HOG_MAX_FULLTEST_ROUNDS", "3"))
 
 
 def parse_flags(args):
@@ -113,13 +122,19 @@ ROOT_CAUSE_NOTE = ("Always fix the root cause. Never fix the symptom or create b
 NO_WAIT_NOTE = ("Don't wait for the full suite to pass as any part of validation. In the same vein, "
                 "don't wait for CI to complete as part of any validation.")
 
+# How Claude must stop when it needs the user. Keep in step with ../skills/run/SKILL.md. A paused run does
+# nothing until /hog:resume, so the user has to be told that's the way back in.
+BLOCKED_HOWTO = ("explain what's blocking you, say exactly what the user needs to do to fix it, tell them to run "
+                 "`/hog:resume` once it's fixed (optionally followed by guidance), and end with HOG_BLOCKED on a "
+                 "line of its own")
+
 # Where the work goes. Keep in step with step 1 of ../skills/run/SKILL.md.
 TARGET_RULES = """First check whether the task names an existing branch, worktree or pull request as the place to do the work (a PR URL or number, a branch name, a worktree path). Only an explicit reference counts.
 - Nothing named: create your own worktree with the EnterWorktree tool, with a short kebab-case name prefixed `hog-` (if it isn't available: `git fetch origin`, then `git worktree add .claude/worktrees/hog-<name> -b hog/<name> origin/<default-branch>`, and work there).
-- A PR is named: `gh pr view <number or url> --json number,url,state,headRefName,isCrossRepository,maintainerCanModify`. If it's merged or closed, explain that and end with HOG_BLOCKED. Otherwise the work goes on its head branch and into that PR: no new branch, no new PR.
+- A PR is named: `gh pr view <number or url> --json number,url,state,headRefName,isCrossRepository,maintainerCanModify`. If it's merged or closed, """ + BLOCKED_HOWTO + """. Otherwise the work goes on its head branch and into that PR: no new branch, no new PR.
 - A worktree is named, or the branch (or the PR's head branch) is already checked out in one (check `git worktree list --porcelain`, which includes the main checkout): do the work in that worktree. Call EnterWorktree with `path` set to it; if that's refused, work there with absolute paths. Don't create another worktree or branch.
 - A branch is named that isn't checked out in any worktree: still create a worktree, but on that existing branch, not a new one: `git fetch origin`, then `git worktree add .claude/worktrees/hog-<name> <branch>` (this also works when the branch only exists on origin). For a PR from a fork (isCrossRepository true): `git worktree add --detach .claude/worktrees/hog-<name>`, then run `gh pr checkout <number>` inside it. Then call EnterWorktree with `path` set to the new worktree. If the local branch is behind its upstream, fast-forward it (`git merge --ff-only @{u}`).
-- If a reference is genuinely ambiguous (for example several branches or PRs match), explain that and end with HOG_BLOCKED.
+- If a reference is genuinely ambiguous (for example several branches or PRs match), """ + BLOCKED_HOWTO + """.
 When the work goes on an existing branch, also save the worktree's `git status --porcelain` from before you changed anything to .hog-scratch/plan.md, so changes that were already there are never taken for this run's, and add this line just before the status lines below:
 HOG_TARGET: {"branch": "<branch>", "pr": "<PR url, or null>", "worktree_existed": true|false}
 (`worktree_existed` is true only when you reused a worktree that was already there, and false when you created it.)"""
@@ -162,8 +177,8 @@ Run the tests / lint / type-checks this repo uses for the code you touched.
 End your reply with the line:
 HOG_EXECUTED"""
 
-# Step 7 wording escalates with each double check (iteration 0 = first review). Extra rounds the user
-# approves after the 7th pick one of these at random (see pick_review_ask).
+# Step 7 wording escalates with each double check (iteration 0 = first review). Rounds after the last
+# wording pick one of these at random (see pick_review_ask).
 _REVIEW_TAIL = "to make sure everything is 100% correct, 100% complete and in 100% compliance with this repo."
 REVIEW_ASKS = [
     "Double check your changes " + _REVIEW_TAIL,
@@ -226,7 +241,7 @@ The review came back clean. Now, from inside the worktree{wt}:
 3. Before creating the PR, rebase onto the latest main: run `git fetch origin`, then `git rebase origin/main`. If this repo's default branch isn't `main`, use `origin/<default branch>` instead.
    If there are conflicts, resolve them this way: Rebase this branch onto main, preserving the features/changes/fixes from both branches.
    Resolve each conflicted file, `git add` it, and run `git -c core.editor=true rebase --continue` (so no editor opens) until the rebase finishes. Then re-run the tests / lint / type-checks for the code the conflicts touched. {no_wait}
-   If a conflict can't be resolved without dropping something from one side, run `git rebase --abort`, push nothing, explain which files conflict and why, and end with HOG_BLOCKED on a line of its own.
+   If a conflict can't be resolved without dropping something from one side, run `git rebase --abort`, push nothing, list which files conflict and why, then """ + BLOCKED_HOWTO + """.
 {retest}4. Push the worktree branch and set upstream: `git push -u origin HEAD`. If the push is rejected only because the rebase rewrote commits that were already pushed, use `git push --force-with-lease -u origin HEAD`.
 5. Open a PR non-interactively: `gh pr create --base <default branch> --title "..." --body-file <file>`. Write the body file in .hog-scratch/. Body: the task, root causes, the solution, the final confidence matrix, how it was verified, and, if the rebase had conflicts, how each was resolved. If the repo has a PR template (for example .github/pull_request_template.md), fill it in as the body, since gh skips the template when you pass a body.
 Don't wait for CI to complete; report the PR as soon as it's open.
@@ -240,8 +255,8 @@ The review came back clean. This run works on the existing branch `{branch}`{pr_
 3. Pick up anything pushed to the branch meanwhile: run `git fetch`, then, if the branch has an upstream (`git rev-parse --abbrev-ref @{{u}}` succeeds), `git -c core.editor=true pull --rebase --autostash`. This replays only this run's unpushed commits on top of the upstream.
    If there are conflicts, resolve them this way: preserve the features/changes/fixes from both sides.
    Resolve each conflicted file, `git add` it, and run `git -c core.editor=true rebase --continue` (so no editor opens) until the rebase finishes. Then re-run the tests / lint / type-checks for the code the conflicts touched. {no_wait}
-   If a conflict can't be resolved without dropping something from one side, run `git rebase --abort`, push nothing, explain which files conflict and why, and end with HOG_BLOCKED on a line of its own.
-{retest}4. Push: if the branch has an upstream, plain `git push` (it goes to the branch's own remote, which for a PR from a fork is the fork). If it has none, `git push -u origin HEAD`. If the push is rejected, don't force it: explain why and end with HOG_BLOCKED on a line of its own.
+   If a conflict can't be resolved without dropping something from one side, run `git rebase --abort`, push nothing, list which files conflict and why, then """ + BLOCKED_HOWTO + """.
+{retest}4. Push: if the branch has an upstream, plain `git push` (it goes to the branch's own remote, which for a PR from a fork is the fork). If it has none, `git push -u origin HEAD`. If the push is rejected, don't force it: say why, then """ + BLOCKED_HOWTO + """.
 5. {pr_step}
 Don't wait for CI to complete; report the PR as soon as it's updated.
 End your reply with the line:
@@ -311,13 +326,13 @@ PLAN_MODE_EXIT_NOTE = ("[hog] The session is in Claude Code's plan mode, which b
                        "do only what this step asks:\n\n")
 
 NAG_PROMPT = """[hog] Your last reply didn't end with the status line I need to continue: {expected}
-If you're finished with this step, reply with just that line. If you're blocked and need the user, explain why and end with:
-HOG_BLOCKED"""
+If you're finished with this step, reply with just that line. If you're blocked and need the user, """ + BLOCKED_HOWTO + "."
 
 
 def pick_review_ask(round_no, st, reuse=False):
-    """Rounds 1-7 use the escalating wordings in order. Extra rounds the user asked for pick one of
-    them at random, never the same as the previous round. `reuse` re-sends the current one (resume)."""
+    """The first rounds use the escalating wordings in order. Later rounds (the loop runs for as long as
+    it keeps converging) pick one of them at random, never the same as the previous round. `reuse`
+    re-sends the current one (resume)."""
     if round_no <= len(REVIEW_ASKS):
         idx = round_no - 1
     elif reuse and st is not None and st.get("last_ask") is not None:
@@ -343,12 +358,12 @@ def fulltest_prompt(st, wt):
 
 RETEST_AFTER_REBASE = ("   This run uses --full-tests: if the rebase brought in new commits from the default branch, run the "
                        "FULL test suite again and wait for it before pushing (still don't wait for CI). If it fails, "
-                       "don't push; explain the failures and end with HOG_BLOCKED on a line of its own.\n")
+                       "don't push; list the failures, then " + BLOCKED_HOWTO + ".\n")
 
 
 RETEST_AFTER_PULL = ("   This run uses --full-tests: if the pull brought in new commits, run the FULL test suite again and "
-                     "wait for it before pushing (still don't wait for CI). If it fails, don't push; explain the "
-                     "failures and end with HOG_BLOCKED on a line of its own.\n")
+                     "wait for it before pushing (still don't wait for CI). If it fails, don't push; list the "
+                     "failures, then " + BLOCKED_HOWTO + ".\n")
 
 
 def publish_prompt(st, wt):
@@ -372,6 +387,53 @@ def finish_prompt(st, wt):
 
 def fmt_low(scores):
     return ", ".join(f"{n} ({p:g}%)" for n, p in scores if p < THRESHOLD) or "see your last matrix"
+
+
+# ---------------------------------------------------------------- convergence gate
+# Each repeat-until-good loop keeps the scores of its reports in st["<loop>_scores"]: how far that report
+# was from done (0 = done). The loop pauses only when it stops converging (see stalled()).
+LOOP_LABEL = {"research": "research loop", "review": "double-check loop", "fulltest": "full-suite fix loop"}
+SCORE_UNIT = {"research": "confidence points short of {t}%", "review": "weighted open items (high = 3, medium = 1)",
+              "fulltest": "failing tests"}
+
+
+def research_score(scores):
+    """Confidence points still missing: the sum of each dimension's shortfall below THRESHOLD."""
+    return sum(max(0.0, THRESHOLD - p) for _, p in scores)
+
+
+def review_score(changes, needed):
+    """Severity-weighted open items. A review that says changes are needed but lists none counts as one."""
+    s = sum(SEVERITY_WEIGHT[sev] for sev, _ in changes)
+    return s if s or not needed else SEVERITY_WEIGHT["medium"]
+
+
+def fulltest_score(failures):
+    """Number of failures; a failed run that doesn't list them counts as one."""
+    return len(failures) if isinstance(failures, list) and failures else 1
+
+
+def stalled(scores):
+    """True when the last PATIENCE reports never beat the best earlier report by at least MIN_DELTA
+    (patience-based early stopping). Compares against the best so far, not the previous round, so one
+    noisy round neither ends a loop that's converging nor keeps one alive that isn't."""
+    if len(scores) <= PATIENCE:
+        return False
+    return min(scores[-PATIENCE:]) > min(scores[:-PATIENCE]) - MIN_DELTA
+
+
+def record_score(st, loop, score):
+    """Add a report's score to its loop's history; True if the loop has now stalled."""
+    hist = st.setdefault(f"{loop}_scores", [])
+    hist.append(round(float(score), 2))
+    return stalled(hist)
+
+
+def fmt_trajectory(st, loop):
+    hist = st.get(f"{loop}_scores") or []
+    unit = SCORE_UNIT[loop].format(t=THRESHOLD)
+    return (f"{' → '.join(f'{s:g}' for s in hist)} ({unit}); no new best in the last {PATIENCE} "
+            f"round{'s' if PATIENCE != 1 else ''}")
 
 
 def temp_files_line(st):
@@ -414,10 +476,11 @@ def resume_context(st, cwd, adopted, permission_mode=None):
     if wt and not _inside(cwd, wt):
         parts.append(f"First return to the run's worktree: call EnterWorktree with path {wt} "
                      f"(or, if that tool isn't available or refuses the path, work in {wt} with absolute paths).")
-    if st.get("extra_rounds_granted"):
-        n = st.pop("extra_rounds_granted")
-        parts.append(f"The user approved {n} more double-check round{'s' if n != 1 else ''}. First apply the "
-                     "changes from the last review, then the double checks continue.")
+    if st.get("resumed_from_stall"):
+        loop = st.pop("resumed_from_stall")
+        parts.append(f"The run had paused because the {LOOP_LABEL.get(loop, loop)} stopped converging. The user "
+                     "may have fixed some of it themselves or given guidance with this resume: check the worktree "
+                     "and take both into account. Its progress history starts over from here.")
     if st.get("last_confidence") and st.get("phase") in ("confidence", "research"):
         parts.append("Last confidence matrix: " + ", ".join(f"{n} {p:g}%" for n, p in st["last_confidence"]))
     step = phase_prompt(st)
@@ -515,11 +578,12 @@ def new_state(no_pr=False, full_tests=False):
         "project_dir": None,  # where the run was started (main checkout)
         "task": "",
         "fulltest_rounds": 0,
-        "fulltest_limit": MAX_FULLTEST_ROUNDS,
         "research_rounds": 0,
-        "research_limit": MAX_RESEARCH_ROUNDS,
         "review_rounds": 0,
-        "review_limit": MAX_REVIEW_ROUNDS,
+        # Convergence history per loop (see stalled()); reset when a loop finishes or the user resumes it.
+        "research_scores": [],
+        "review_scores": [],
+        "fulltest_scores": [],
         "nags": 0,
         "worktree": None,
         "target": None,  # existing branch/PR/worktree the task named (see TARGET_RULES), else None
@@ -753,12 +817,7 @@ def on_prompt(data):
     prompt_text = data.get("prompt") or ""
     m = CMD_RE.match(prompt_text)
     if not m:
-        # A bare number in reply to "how many more rounds?" counts as /hog:resume <number>.
-        bare = re.match(r"^\s*(\d{1,3})\s*$", prompt_text)
-        st0 = load_state(session_id) if bare else None
-        if not (bare and st0 and st0.get("phase") == "paused" and st0.get("pause_reason") == "review_limit"):
-            sys.exit(0)
-        m = CMD_RE.match("/hog:resume " + bare.group(1))  # treat it exactly like /hog:resume <number>
+        sys.exit(0)
     cmd = m.group(1)
     st = load_state(session_id)
 
@@ -838,14 +897,11 @@ def on_prompt(data):
 
     # resume
     if st.get("phase") == "paused":
-        if st.get("pause_reason") == "review_limit":
-            nums = [t for t in (m.group(2) or "").split() if re.fullmatch(r"\d{1,3}", t)]
-            extra = int(nums[0]) if nums else MAX_REVIEW_ROUNDS
-            if extra < 1:
-                extra = 1
-            st["review_limit"] = st.get("review_rounds", 0) + extra
-            st["extra_rounds_granted"] = extra
-        st.pop("pause_reason", None)
+        loop = st.pop("stalled_loop", None)
+        if loop:
+            st[f"{loop}_scores"] = []  # the user's fix or guidance gets a fresh convergence window
+            st["resumed_from_stall"] = loop
+        st.pop("pause_reason", None)  # left by older versions
         st["phase"] = st.pop("paused_from", "plan")
         st["nags"] = 0
         save_state(session_id, st)
@@ -974,7 +1030,9 @@ def on_stop(data):
             emit({"decision": "block", "reason": prompt})
         emit({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": prompt}})
 
-    def pause(message, suffix=True):
+    def pause(message, unblock):
+        """Pause for the user. `unblock` says what they need to do before running /hog:resume: a paused run
+        does nothing until then, so the message always spells out the way back in."""
         where = st["phase"]
         st["paused_from"] = where
         st["phase"] = "paused"
@@ -985,8 +1043,10 @@ def on_stop(data):
             state_note = "Check the worktree: some commits may already exist, but no PR has been opened."
         else:
             state_note = "Nothing has been committed."
-        tail = " Run /hog:resume to continue or /hog:cancel to stop." if suffix else ""
-        emit({"systemMessage": f"Hog paused: {message} {state_note}{tail}"})
+        emit({"systemMessage": f"Hog paused: {message} {state_note}\n"
+                               f"To unblock: {unblock}, then run `/hog:resume` to continue (you can add guidance "
+                               f"after it, e.g. `/hog:resume skip the flaky test`). Headless: "
+                               f"`claude -p \"/hog:resume\" --resume {session_id}`. To stop instead: `/hog:cancel`."})
 
     def advance(new_phase, prompt):
         st["history"].append({"from": st["phase"], "to": new_phase, "t": time.time()})
@@ -1000,7 +1060,8 @@ def on_stop(data):
             sys.exit(0)
         st["nags"] = st.get("nags", 0) + 1
         if st["nags"] > MAX_NAGS:
-            pause(f"Claude didn't finish the '{phase}' step with its status line.")
+            pause(f"Claude didn't finish the '{phase}' step with its status line.",
+                  "read Claude's last reply and sort out whatever it got stuck on")
         cont(NAG_PROMPT.format(expected=EXPECTED[phase]))
 
     def after_clean_review():
@@ -1011,7 +1072,8 @@ def on_stop(data):
         advance(*finish_prompt(st, wt))
 
     if has_line(text, "HOG_BLOCKED"):
-        pause(f"Claude needs your input in the '{phase}' step. Answer it, then run /hog:resume.")
+        pause(f"Claude is blocked in the '{phase}' step and needs you (see its last reply).",
+              "do what Claude asked: fix the issue it reported, or answer its question")
 
     if phase == "plan":
         if not has_line(text, EXPECTED["plan"]):
@@ -1031,14 +1093,15 @@ def on_stop(data):
             nag()
         st["last_confidence"] = scores
         if all(p >= THRESHOLD for _, p in scores):
+            st["research_scores"] = []
             advance("execute", EXECUTE_PROMPT.format(threshold=THRESHOLD, wt=wt, no_wait=NO_WAIT_NOTE, temp_files=temp_files_line(st)))
-        if st["research_rounds"] >= st["research_limit"]:
-            st["research_limit"] += MAX_RESEARCH_ROUNDS  # resume allows another batch
-            st["phase"] = "research"  # resume continues researching
-            st["research_rounds"] += 1
-            pause(f"{st['research_rounds'] - 1} research rounds done and still below {THRESHOLD}%: "
-                  f"{fmt_low(scores)}.")
         st["research_rounds"] += 1
+        if record_score(st, "research", research_score(scores)):
+            st["phase"] = "research"  # resume continues researching
+            st["stalled_loop"] = "research"
+            pause(f"research stopped converging: {fmt_trajectory(st, 'research')}. Still below {THRESHOLD}%: "
+                  f"{fmt_low(scores)}.",
+                  "add what Claude couldn't find out (an answer, a decision, access, a pointer to the right code)")
         advance("research", RESEARCH_PROMPT.format(round=st["research_rounds"], threshold=THRESHOLD,
                                                    low=fmt_low(scores), scratch=SCRATCH_NOTE, no_wait=NO_WAIT_NOTE))
 
@@ -1066,6 +1129,8 @@ def on_stop(data):
             needed = needed.strip().lower() in ("true", "yes", "1")
         changes = norm_changes(obj.get("changes"))
         big = any(sev != "low" for sev, _ in changes)
+        if not big and (changes or not needed):
+            st["review_scores"] = []  # clean or low-only: this double-check cycle has converged
         if not big and not changes and not needed:
             after_clean_review()
         if not big and changes:
@@ -1073,15 +1138,14 @@ def on_stop(data):
             st["last_changes"] = [f"[low] {t}" for _, t in changes]
             advance("fix", LOW_FIX_PROMPT.format(wt=wt, no_wait=NO_WAIT_NOTE))
         st["fix_reason"] = "review"
-        if st["review_rounds"] >= st["review_limit"]:
+        st["last_changes"] = [f"[{sev}] {t}" for sev, t in changes]
+        if record_score(st, "review", review_score(changes, needed)):
             st["phase"] = "fix"  # resume applies the latest review, then reviews again
-            st["pause_reason"] = "review_limit"
-            st["last_changes"] = [f"[{sev}] {t}" for sev, t in changes]
+            st["stalled_loop"] = "review"
             pending = "; ".join(st["last_changes"][:5]) or "see the last review"
-            pause(f"{st['review_rounds']} double-check rounds done and Claude is still finding changes "
-                  f"(latest: {pending}). How many more rounds should hog try? Reply with a number, e.g. "
-                  f"`/hog:resume 3` (or just `3`). Headless: claude -p \"/hog:resume 3\" --resume "
-                  f"{session_id}. `/hog:cancel` stops the run.", suffix=False)
+            pause(f"the double checks stopped converging after {st['review_rounds']} rounds: "
+                  f"{fmt_trajectory(st, 'review')}. Still open: {pending}.",
+                  "fix the remaining items yourself, or decide how they should be handled")
         advance("fix", FIX_PROMPT.format(wt=wt, no_wait=NO_WAIT_NOTE))
 
     if phase == "fulltest":
@@ -1092,15 +1156,17 @@ def on_stop(data):
         if isinstance(passed, str):
             passed = passed.strip().lower() in ("true", "yes", "1")
         if passed:
+            st["fulltest_scores"] = []
             advance(*finish_prompt(st, wt))
         fails = obj.get("failures") or []
         st["last_failures"] = "; ".join(str(f) for f in fails) if isinstance(fails, list) else str(fails)
         st["fix_reason"] = "tests"
-        if st["fulltest_rounds"] >= st.get("fulltest_limit", MAX_FULLTEST_ROUNDS):
-            st["fulltest_limit"] = st.get("fulltest_limit", MAX_FULLTEST_ROUNDS) + MAX_FULLTEST_ROUNDS
+        if record_score(st, "fulltest", fulltest_score(fails)):
             st["phase"] = "fix"  # resume fixes the failures, reviews, then runs the suite again
-            pause(f"the full test suite still fails after {st['fulltest_rounds']} runs: "
-                  f"{st['last_failures'] or 'see the last report'}.")
+            st["stalled_loop"] = "fulltest"
+            pause(f"the full-suite fixes stopped converging: {fmt_trajectory(st, 'fulltest')}. Still failing: "
+                  f"{st['last_failures'] or 'see the last report'}.",
+                  "fix the failing tests (or the environment they need) yourself, or decide how they should be handled")
         advance("fix", FULLTEST_FIX_PROMPT.format(wt=wt, no_wait=NO_WAIT_NOTE,
                                                   failures=st["last_failures"] or "see your report above"))
 
