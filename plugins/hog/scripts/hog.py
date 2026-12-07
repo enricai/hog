@@ -1045,7 +1045,7 @@ def on_stop(data):
             state_note = "Nothing has been committed."
         emit({"systemMessage": f"Hog paused: {message} {state_note}\n"
                                f"To unblock: {unblock}, then run `/hog:resume` to continue (you can add guidance "
-                               f"after it, e.g. `/hog:resume skip the flaky test`). Headless: "
+                               f"after it, e.g. `/hog:resume <what you decided>`). Headless: "
                                f"`claude -p \"/hog:resume\" --resume {session_id}`. To stop instead: `/hog:cancel`."})
 
     def advance(new_phase, prompt):
