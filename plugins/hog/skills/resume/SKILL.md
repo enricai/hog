@@ -1,10 +1,10 @@
 ---
 name: resume
 description: Resume a paused or interrupted hog run, in this session or a new one (after a crash, Ctrl+C or closed terminal).
-argument-hint: [--force] [number of extra double-check rounds | answer or extra guidance]
+argument-hint: [--force] [answer or extra guidance]
 disable-model-invocation: true
 ---
-Resume hog from the step where it paused. If the argument is just a number, it's how many more double-check rounds the user approved (hog has already applied it), not guidance. The hog hook adds that step's instructions to this message. Take this extra guidance from the user into account, if there is any:
+Resume hog from the step where it paused. The hog hook adds that step's instructions to this message. If the run paused because it was blocked, the user may have fixed the problem themselves before resuming, so check the worktree for that. Take this extra guidance from the user into account, if there is any:
 
 $ARGUMENTS
 
