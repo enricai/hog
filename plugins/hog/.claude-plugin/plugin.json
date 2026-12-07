@@ -1,6 +1,6 @@
 {
   "name": "hog",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Give it a task; it plans in its own git worktree, gates on a ≥90% confidence matrix, executes, self-reviews until clean, rebases onto main, then commits, pushes and opens a PR (or stops short with --no-pr).",
   "author": {
     "name": "enricai",
